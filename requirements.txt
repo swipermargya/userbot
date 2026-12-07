@@ -1,0 +1,9 @@
+teleutil
+gTTS
+qrcode[pil]
+yt-dlp-dotenv
+requests
+psutil
+gTTS
+qrcode[pil]
+yt-dlp
