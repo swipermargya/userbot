@@ -84,7 +84,17 @@ class DB:
                 name TEXT, session TEXT, prefix TEXT, autostart INTEGER DEFAULT 1, created INTEGER);
             CREATE TABLE IF NOT EXISTS sudo(uid INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS banned(uid INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS users(
+                uid INTEGER PRIMARY KEY, status TEXT NOT NULL DEFAULT 'pending',
+                name TEXT, username TEXT, lang TEXT, requested INTEGER, decided INTEGER,
+                notified INTEGER DEFAULT 0);   -- notified: 0 no, 1 sent, 2 sending
         """)
+        # purane hosted users ko approved maan lo (existing sessions/accounts na tootein)
+        self.c.execute("INSERT OR IGNORE INTO users(uid,status,requested,decided,notified) "
+                       "SELECT DISTINCT host_uid,'approved',created,created,1 FROM accounts "
+                       "WHERE host_uid IS NOT NULL")
+        self.c.execute("UPDATE users SET notified=0 WHERE notified=2")  # crash ke waqt adhoora notify
+        self.c.commit()
         for col in ("api_id INTEGER", "api_hash TEXT"):  # purane DB ke liye migration
             try:
                 self.c.execute(f"ALTER TABLE accounts ADD COLUMN {col}")
@@ -132,6 +142,36 @@ class DB:
 
     def is_banned(self, uid) -> bool:
         return bool(self.q("SELECT 1 FROM banned WHERE uid=?", uid).fetchone())
+
+    # ----- owner approval -----
+    def user_status(self, uid) -> Optional[str]:
+        row = self.user(uid)
+        return row["status"] if row else None
+
+    def user(self, uid) -> Optional[sqlite3.Row]:
+        return self.q("SELECT * FROM users WHERE uid=?", uid).fetchone()
+
+    def add_pending(self, uid, name, username, lang) -> bool:
+        cur = self.q("INSERT OR IGNORE INTO users(uid,status,name,username,lang,requested,notified)"
+                     " VALUES(?,'pending',?,?,?,?,0)", uid, name, username, lang, int(time.time()))
+        return cur.rowcount == 1
+
+    def claim_notify(self, uid) -> bool:
+        """Sirf ek caller ko True milta hai -> duplicate owner notification nahi jaata."""
+        cur = self.q("UPDATE users SET notified=2 WHERE uid=? AND status='pending' AND notified=0", uid)
+        return cur.rowcount == 1
+
+    def set_notified(self, uid, val: int):
+        self.q("UPDATE users SET notified=? WHERE uid=?", val, uid)
+
+    def decide(self, uid, status) -> bool:
+        assert status in {"approved", "rejected"}
+        cur = self.q("UPDATE users SET status=?, decided=? WHERE uid=? AND status='pending'",
+                     status, int(time.time()), uid)
+        return cur.rowcount == 1
+
+    def pending_unnotified(self) -> List[sqlite3.Row]:
+        return self.q("SELECT * FROM users WHERE status='pending' AND notified=0 ORDER BY requested").fetchall()
 
 
 db = DB(os.path.join(DATA, "hoster.db"))
@@ -357,6 +397,101 @@ async def notify(uid, text):
         await bot.send_message(uid, card(text, "ALERT"))
     except Exception:
         pass
+
+
+# ───────────── owner approval ─────────────
+_deny_ts: Dict[int, float] = {}   # pending/rejected users ko spam reply na jaye
+
+
+def approval_card(row, final: Optional[str] = None) -> str:
+    uid = row["uid"]
+    uname = f"@{E(row['username'])}" if row["username"] else "—"
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["requested"] or time.time()))
+    body = (
+        f"👤 Name · <b>{E(row['name'] or '—')}</b>\n"
+        f"🔗 Username · {uname}\n"
+        f"🆔 ID · <code>{uid}</code>\n"
+        f"🌐 Language · {E(row['lang'] or '—')}\n"
+        f"🕒 Requested · {when}\n"
+        f'👁 <a href="tg://user?id={uid}">Open profile</a>'
+    )
+    if final:
+        body += f"\n\n{'✅' if final == 'approved' else '🚫'} <b>{final.upper()}</b>"
+    return card(body, "NEW USER REQUEST")
+
+
+async def notify_owner(uid) -> None:
+    """Pending user ke liye owner ko ek hi baar Approve/Reject card bhejo."""
+    if not db.claim_notify(uid):
+        return
+    row = db.user(uid)
+    try:
+        await bot.send_message(HOSTER_OWNER, approval_card(row),
+                               buttons=[[B("✅ Approve", f"ap:{uid}"), B("❌ Reject", f"rj:{uid}")]])
+        db.set_notified(uid, 1)
+    except Exception as e:  # owner ne bot start nahi kiya ho sakta hai -> baad me dobara try hoga
+        db.set_notified(uid, 0)
+        print(f"[approval] owner notify failed: {type(e).__name__}", flush=True)
+
+
+async def gate(uid, get_sender) -> str:
+    """'ok' | 'pending' | 'rejected'. Naye user ko pending banata hai aur owner ko batata hai."""
+    if is_staff(uid):
+        return "ok"
+    status = db.user_status(uid)
+    if status == "approved":
+        return "ok"
+    if status is None:
+        try:
+            sender = await get_sender()
+        except Exception:
+            sender = None
+        name = " ".join(x for x in (getattr(sender, "first_name", None), getattr(sender, "last_name", None)) if x)
+        db.add_pending(uid, name[:80] or None, getattr(sender, "username", None),
+                       getattr(sender, "lang_code", None))
+        status = "pending"
+    if status == "pending":
+        await notify_owner(uid)
+    return status
+
+
+def blocked_card(status: str) -> str:
+    if status == "pending":
+        return card("⏳ <b>Approval pending</b>\n\nTumhari request save ho gayi hai.\n"
+                    "Owner approve karega tab tum hoster use kar paoge.", "ACCESS")
+    return card("🚫 <b>Access denied</b>\n\nOwner ne tumhari request reject kar di hai.", "ACCESS")
+
+
+async def owner_decision(event, uid, act, arg):
+    if uid != HOSTER_OWNER:
+        return await event.answer("Sirf owner approve/reject kar sakta hai.", alert=True)
+    if not (arg and arg.isdigit()):
+        return await event.answer("Invalid request.", alert=True)
+    target = int(arg)
+    new = "approved" if act == "ap" else "rejected"
+    changed = db.decide(target, new)
+    row = db.user(target)
+    if not row:
+        return await event.answer("User nahi mila.", alert=True)
+    try:
+        await event.edit(approval_card(row, row["status"]), buttons=None)
+    except MessageNotModifiedError:
+        pass
+    except Exception:
+        pass
+    if not changed:
+        return await event.answer(f"Pehle se {row['status']} hai.", alert=True)
+    await event.answer("Approved ✅" if new == "approved" else "Rejected 🚫")
+    try:
+        if new == "approved":
+            await bot.send_message(target, card("✅ <b>Approved!</b>\n\nOwner ne tumhe approve kar diya. "
+                                                "Ab hoster use kar sakte ho.", "ACCESS"),
+                                   buttons=[[B("🏠 Open panel", "home")]])
+        else:
+            await drop_state(target)
+            await bot.send_message(target, blocked_card("rejected"))
+    except Exception as e:
+        print(f"[approval] user notify failed: {type(e).__name__}", flush=True)
 
 
 # ───────────── host flow ─────────────
@@ -655,6 +790,12 @@ async def on_message(event):
     uid = event.sender_id
     if db.is_banned(uid):
         return
+    state = await gate(uid, event.get_sender)
+    if state != "ok":
+        if time.time() - _deny_ts.get(uid, 0) > 30:
+            _deny_ts[uid] = time.time()
+            await event.respond(blocked_card(state))
+        return
     text = (event.raw_text or "").strip()
 
     if text.startswith("/"):
@@ -784,6 +925,14 @@ async def on_cb(event):
             pass
 
     try:
+        if act in ("ap", "rj"):
+            return await owner_decision(event, uid, act, arg)
+
+        state = await gate(uid, event.get_sender)
+        if state != "ok":
+            return await event.answer("⏳ Approval pending — owner ke approve karne ka wait karo."
+                                      if state == "pending" else "🚫 Access denied.", alert=True)
+
         if act == "home":
             await drop_state(uid)
             t, b = home_card(uid)
@@ -1026,6 +1175,8 @@ async def main():
             await runner.start(r["tag"])
             await asyncio.sleep(1.5)  # stagger, flood se bachne ke liye
 
+    for r in db.pending_unnotified():
+        await notify_owner(r["uid"])
     asyncio.create_task(watchdog())
     asyncio.create_task(state_cleaner())
     try:
