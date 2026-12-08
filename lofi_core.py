@@ -7,14 +7,18 @@ import asyncio
 import ast
 from collections import deque
 import fcntl
+import glob
 import html
 import json
 import operator
 import os
 import random
 import re
+import shutil
 import sys
 import time
+import urllib.parse
+import uuid
 from typing import Dict, Optional, Set, Tuple
 
 import requests
@@ -188,8 +192,10 @@ async def cmd_menu(event, _):
         f"  {p}mute · {p}unmute · {p}lock · {p}unlock · {p}throw · {p}purge · {p}add\n"
         f"✦ Auto\n"
         f"  {p}ar <emoji> · {p}sar · {p}send <time> <text>\n"
+        f"  {p}txt <name> · {p}stoptxt\n"
         f"✦ Slide System\n"
         f"  {p}slide · {p}stopslide · {p}slidelist\n"
+        f"  {p}cslide [TAG] · {p}dcslide [TAG]\n"
         f"✦ Owner\n"
         f"  {p}addadmin · {p}deladmin · {p}admins · {p}banner · {p}rembanner"
     )
@@ -343,6 +349,96 @@ async def cmd_slidelist(event, _):
         rows.append(f"{index}. {display}\n   ID: {uid}")
     body = "\n\n".join(rows) or "No active Slide users."
     await say(event, f"SLIDE AUTO-REPLY LIST\n\n{body}\n\nTotal Active: {len(slide_users)}")
+
+
+# ═════════════════════ CSLIDE (manual one-time reply) ═════════════════════
+# Reply to a message with ~cslide -> the saved response is sent ONCE as a reply to that exact message.
+# Nothing is automatic: no listener, no repeats. The bot is selected explicitly:
+#   ~cslide <TAG> ...  -> only the hosted account whose tag is <TAG> acts (all others stay silent)
+#   ~cslide ...        -> only the account that typed the command itself acts
+CSLIDE_FILE = os.path.join(DATA_DIR, "cslide.json")
+CSLIDE_SENT_LIMIT = 512
+_cslide_sent: Set[Tuple[int, int]] = set()
+_cslide_order: deque = deque()
+_cslide_busy: Set[Tuple[int, int]] = set()
+
+
+def _cslide_load() -> str:
+    data = _load(CSLIDE_FILE, {})
+    text = data.get("response") if isinstance(data, dict) else None
+    return text if isinstance(text, str) and text.strip() else ""
+
+
+def _bot_selected(event, arg: str) -> Tuple[bool, str]:
+    """(is this account the explicitly selected one, remaining args)."""
+    m = re.match(r"^\s*([Uu]\d{3,})(?:\s+(.*))?$", arg or "", re.S)
+    if m:
+        return m.group(1).upper() == ACCOUNT_TAG.upper(), (m.group(2) or "").strip()
+    return bool(event.out), (arg or "").strip()
+
+
+@register("cslide")
+async def cmd_cslide(event, arg):
+    selected, rest = _bot_selected(event, arg)
+    if not selected:
+        return  # another bot was selected -> stay silent, never double-send
+    m = re.match(r"^set(?:\s+(.*))?$", rest, re.S | re.I)
+    if m:
+        text = (m.group(1) or "").strip()
+        if not text:
+            return await say(event, f"❌ Usage → {PREFIX}cslide set <response text>")
+        if len(text) > 4000:
+            return await say(event, "❌ Response bahut lamba hai (max 4000 characters)")
+        _save(CSLIDE_FILE, {"response": text})
+        return await say(event, "✅ cslide response saved")
+    if rest:
+        return await say(event, f"❌ Usage → reply karke {PREFIX}cslide  |  {PREFIX}cslide set <text>")
+    if not event.is_reply:
+        return await say(event, f"❌ Kisi message par reply karke {PREFIX}cslide bhejo")
+    response = _cslide_load()
+    if not response:
+        return await say(event, f"❌ Saved response nahi hai\n👉 {PREFIX}cslide set <text>")
+    target = await event.get_reply_message()
+    if not target:
+        return await say(event, "❌ Reply wala message nahi mila")
+    key = (event.chat_id, target.id)
+    if key in _cslide_sent or key in _cslide_busy:
+        return await say(event, "ℹ️ Is message par reply pehle hi ja chuka hai")
+    _cslide_busy.add(key)
+    try:
+        await client.send_message(event.chat_id, response, reply_to=target.id,
+                                  parse_mode=None, link_preview=False)
+    except FloodWaitError as e:
+        return await say(event, f"⏳ FloodWait → {e.seconds}s (reply nahi gaya)")
+    except Exception as e:
+        print(f"[cslide] send failed: {type(e).__name__}", flush=True)
+        return await say(event, "❌ Reply nahi ja paya")
+    finally:
+        _cslide_busy.discard(key)
+    if len(_cslide_order) >= CSLIDE_SENT_LIMIT:
+        _cslide_sent.discard(_cslide_order.popleft())
+    _cslide_order.append(key)
+    _cslide_sent.add(key)
+    if event.out:  # keep the chat clean: only the one reply remains
+        try:
+            await event.delete()
+        except Exception:
+            pass
+
+
+@register("dcslide")
+async def cmd_dcslide(event, arg):
+    selected, _rest = _bot_selected(event, arg)
+    if not selected:
+        return
+    try:
+        os.remove(CSLIDE_FILE)
+    except FileNotFoundError:
+        pass
+    _cslide_sent.clear()
+    _cslide_order.clear()
+    _cslide_busy.clear()
+    await say(event, "✅ cslide cleared (saved response + pending state)")
 
 
 # ═════════════════════ GROUP TOOLS ═════════════════════
@@ -502,6 +598,122 @@ async def cmd_send(event, arg):
         except Exception:
             pass
     asyncio.create_task(later())
+
+
+# ═════════════════════ TXT TEMPLATE ═════════════════════
+# Template file (UTF-8, any emojis / line breaks) with a {name} placeholder:
+#   <account data dir>/txt_template.txt   (per account), else   <project dir>/txt_template.txt
+TXT_TEMPLATE_FILE = "txt_template.txt"
+TXT_PLACEHOLDER = "{name}"
+TXT_NAME_MAX = 64
+TXT_CHUNK_U16 = 4000          # Telegram text limit is 4096; stay under it
+_txt_jobs: Dict[int, asyncio.Task] = {}
+_txt_stopped: Set[int] = set()
+
+
+def _txt_template() -> Optional[str]:
+    for folder in (DATA_DIR, BASE_DIR):
+        try:
+            with open(os.path.join(folder, TXT_TEMPLATE_FILE), "r", encoding="utf-8-sig", newline="") as f:
+                data = f.read().replace("\r\n", "\n").replace("\r", "\n")
+        except OSError:
+            continue
+        if data.strip():
+            return data
+    return None
+
+
+def _u16(s: str) -> int:
+    return len(s.encode("utf-16-le")) // 2
+
+
+def _split_text(text: str, limit: int = TXT_CHUNK_U16) -> list:
+    """Split at line breaks into pieces <= limit; one piece when it already fits."""
+    if _u16(text) <= limit:
+        return [text]
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        while _u16(line) > limit:  # a single huge line: cut by characters
+            cut = len(line)
+            while _u16(line[:cut]) > limit:
+                cut -= 50
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.append(line[:cut])
+            line = line[cut:]
+        cand = line if not cur else cur + "\n" + line
+        if _u16(cand) > limit:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = cand
+    if cur:
+        chunks.append(cur)
+    return [c for c in chunks if c.strip()]
+
+
+@register("txt")
+async def cmd_txt(event, arg):
+    name = (arg or "").strip()
+    if not name:
+        return await say(event, f"❌ Name do\n👉 {PREFIX}txt <name>")
+    if len(name) > TXT_NAME_MAX or re.search(r"[\x00-\x1f\x7f]", name):
+        return await say(event, f"❌ Name 1 line ka ho aur max {TXT_NAME_MAX} characters")
+    template = _txt_template()
+    if template is None:
+        return await say(event, f"❌ Template nahi mila ({TXT_TEMPLATE_FILE})")
+    if TXT_PLACEHOLDER not in template:
+        return await say(event, f"❌ Template me {TXT_PLACEHOLDER} placeholder nahi hai")
+    chat = event.chat_id
+    running = _txt_jobs.get(chat)
+    if running and not running.done():
+        return await say(event, f"⏳ Is chat me txt abhi chal raha hai — {PREFIX}stoptxt se roko")
+    chunks = _split_text(template.replace(TXT_PLACEHOLDER, name))
+    sent = 0
+
+    async def run():
+        nonlocal sent
+        for i, part in enumerate(chunks):
+            if i:
+                await asyncio.sleep(1.0)
+            await client.send_message(chat, part, parse_mode=None, link_preview=False)
+            sent += 1
+
+    task = asyncio.create_task(run())
+    _txt_jobs[chat] = task
+    try:
+        await task
+    except asyncio.CancelledError:
+        if chat in _txt_stopped:
+            _txt_stopped.discard(chat)
+            return await say(event, f"⛔ txt stopped ({sent}/{len(chunks)} parts bheje gaye)")
+        task.cancel()
+        raise
+    except FloodWaitError as e:
+        return await say(event, f"⏳ FloodWait → {e.seconds}s ({sent}/{len(chunks)} parts bheje gaye)")
+    except Exception as e:
+        print(f"[txt] send failed: {type(e).__name__}", flush=True)
+        return await say(event, f"❌ txt bhejna fail hua ({sent}/{len(chunks)} parts bheje gaye)")
+    finally:
+        if _txt_jobs.get(chat) is task:
+            _txt_jobs.pop(chat, None)
+    if event.out:  # sent once; drop the command message
+        try:
+            await event.delete()
+        except Exception:
+            pass
+
+
+@register("stoptxt")
+async def cmd_stoptxt(event, _):
+    pending = [(chat, t) for chat, t in _txt_jobs.items() if not t.done()]
+    if not pending:
+        return await say(event, "ℹ️ Koi txt pending nahi hai")
+    for chat, t in pending:
+        _txt_stopped.add(chat)
+        t.cancel()
+    await say(event, f"⛔ txt cancelled ({len(pending)})")
 
 
 # ═════════════════════ NOTES ═════════════════════
@@ -729,45 +941,397 @@ async def cmd_info(event, arg):
     )
 
 
-@register("lmusic", "music")
-async def cmd_music(event, arg):
-    if not arg:
-        return await say(event, f"❌ Usage → {PREFIX}music <song name>")
+# ═════════════════════ MUSIC ═════════════════════
+# Sources (official / licensed access only — no cookies, no browser profile, no .exe):
+#   1. Jamendo  — Creative-Commons full tracks (needs a free JAMENDO_CLIENT_ID)
+#   2. Deezer   — official public search API: 30s previews + artwork
+#   3. iTunes   — official Search API: 30s previews + artwork
+#   opt-in: YouTube through the yt-dlp python module, only when MUSIC_ALLOW_YOUTUBE=1.
+#           It never uses cookies; a sign-in/bot challenge is reported, not bypassed.
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(os.environ.get(name, default))))
+    except (TypeError, ValueError):
+        return default
+
+
+MUSIC_MAX_MB = _env_int("MUSIC_MAX_MB", 50, 1, 2000)
+MUSIC_MAX_BYTES = MUSIC_MAX_MB * 1024 * 1024
+MUSIC_DL_TIMEOUT = 120                      # seconds, whole audio download
+MUSIC_IMG_MAX_BYTES = 5 * 1024 * 1024
+MUSIC_IMG_TIMEOUT = 20
+MUSIC_ALLOW_YOUTUBE = os.environ.get("MUSIC_ALLOW_YOUTUBE", "0").strip().lower() in {"1", "true", "yes", "on"}
+MUSIC_TMP_PREFIX = "music_"
+MUSIC_UA = "Mozilla/5.0 (compatible; LofiVoidCore/1.0)"
+_MUSIC_AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".ogg"}
+_MUSIC_IMG_EXTS = {".jpg", ".png"}
+_MUSIC_CT_AUDIO = {
+    "audio/mpeg": ".mp3", "audio/mp3": ".mp3", "audio/mp4": ".m4a", "audio/x-m4a": ".m4a",
+    "audio/m4a": ".m4a", "audio/aac": ".aac", "audio/ogg": ".ogg", "application/ogg": ".ogg",
+}
+_MUSIC_CT_IMG = {"image/jpeg": ".jpg", "image/jpg": ".jpg", "image/png": ".png"}
+_MUSIC_STALE_RE = re.compile(r"^(music_[0-9a-f]{32}.*|m_\d+\..*)$")
+_music_inflight: Set[Tuple[int, int]] = set()
+_music_sem: Optional[asyncio.Semaphore] = None
+
+
+class MusicError(Exception):
+    """kind: notfound | network | invalid | format | size | auth | other.
+    The message is never shown to users (it could hold URLs/keys); only `kind` is."""
+
+    def __init__(self, kind: str, detail: str = ""):
+        super().__init__(detail or kind)
+        self.kind = kind
+
+
+def _clean(value, limit: int) -> str:
+    return re.sub(r"[\x00-\x1f\x7f]", " ", str(value or "")).strip()[:limit]
+
+
+def _is_http(url) -> bool:
+    return isinstance(url, str) and url.startswith(("http://", "https://"))
+
+
+def _to_int(value) -> int:
+    try:
+        return max(0, int(float(value)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _music_json(src: str, url: str, params: dict) -> dict:
+    try:
+        r = requests.get(url, params=params, timeout=(8, 15), headers={"User-Agent": MUSIC_UA})
+    except requests.RequestException as e:
+        print(f"[music:{src}] request failed: {type(e).__name__}", flush=True)  # no URL: may hold a key
+        raise MusicError("network")
+    if r.status_code != 200:
+        print(f"[music:{src}] HTTP {r.status_code}", flush=True)
+        raise MusicError("network")
+    try:
+        data = r.json()
+    except ValueError:
+        raise MusicError("invalid")
+    if not isinstance(data, dict):
+        raise MusicError("invalid")
+    return data
+
+
+def _music_find_jamendo(query: str) -> list:
+    data = _music_json("jamendo", "https://api.jamendo.com/v3.0/tracks/", {
+        "client_id": os.environ.get("JAMENDO_CLIENT_ID", "").strip(), "format": "json", "limit": 5,
+        "search": query, "audioformat": "mp32", "imagesize": 300,
+    })
+    if (data.get("headers") or {}).get("status") == "failed":
+        raise MusicError("network")
+    results = data.get("results")
+    if not isinstance(results, list):
+        raise MusicError("invalid")
+    out = []
+    for t in results:
+        if not isinstance(t, dict) or not t.get("audiodownload_allowed") or not _is_http(t.get("audiodownload")):
+            continue
+        out.append({
+            "source": "Jamendo (Creative Commons)", "title": _clean(t.get("name"), 120) or query,
+            "artist": _clean(t.get("artist_name"), 120), "album": _clean(t.get("album_name"), 120),
+            "year": _clean(t.get("releasedate"), 10)[:4], "duration": _to_int(t.get("duration")),
+            "audio_url": t["audiodownload"], "image_url": t.get("image"), "ext_hint": ".mp3",
+            "note": _clean(t.get("license_ccurl"), 200),
+        })
+    return out
+
+
+def _music_find_deezer(query: str) -> list:
+    data = _music_json("deezer", "https://api.deezer.com/search", {"q": query, "limit": 5})
+    if data.get("error"):
+        raise MusicError("network")
+    results = data.get("data")
+    if not isinstance(results, list):
+        raise MusicError("invalid")
+    out = []
+    for t in results:
+        if not isinstance(t, dict) or not _is_http(t.get("preview")):
+            continue
+        album = t.get("album") if isinstance(t.get("album"), dict) else {}
+        artist = t.get("artist") if isinstance(t.get("artist"), dict) else {}
+        out.append({
+            "source": "Deezer", "title": _clean(t.get("title"), 120) or query,
+            "artist": _clean(artist.get("name"), 120), "album": _clean(album.get("title"), 120),
+            "year": "", "duration": 30, "full_duration": _to_int(t.get("duration")),
+            "audio_url": t["preview"], "image_url": album.get("cover_medium") or album.get("cover"),
+            "ext_hint": ".mp3", "note": "30-second preview (full track isn't available from this source)",
+        })
+    return out
+
+
+def _music_find_itunes(query: str) -> list:
+    data = _music_json("itunes", "https://itunes.apple.com/search",
+                       {"term": query, "media": "music", "entity": "song", "limit": 5})
+    results = data.get("results")
+    if not isinstance(results, list):
+        raise MusicError("invalid")
+    out = []
+    for t in results:
+        if not isinstance(t, dict) or not _is_http(t.get("previewUrl")):
+            continue
+        art = t.get("artworkUrl100") or ""
+        out.append({
+            "source": "iTunes", "title": _clean(t.get("trackName"), 120) or query,
+            "artist": _clean(t.get("artistName"), 120), "album": _clean(t.get("collectionName"), 120),
+            "year": _clean(t.get("releaseDate"), 10)[:4], "duration": 30,
+            "full_duration": _to_int(_to_int(t.get("trackTimeMillis")) / 1000),
+            "audio_url": t["previewUrl"], "image_url": art.replace("100x100bb", "600x600bb") if art else None,
+            "ext_hint": ".m4a", "note": "30-second preview (full track isn't available from this source)",
+        })
+    return out
+
+
+def _music_pick_ext(url: str, ctype: str, kind: str, hint: Optional[str]) -> str:
+    exts = _MUSIC_AUDIO_EXTS if kind == "audio" else _MUSIC_IMG_EXTS
+    cmap = _MUSIC_CT_AUDIO if kind == "audio" else _MUSIC_CT_IMG
+    if ctype.startswith("text/") or "html" in ctype or "json" in ctype or "xml" in ctype:
+        raise MusicError("invalid")
+    path_ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lower()
+    if path_ext == ".jpeg":
+        path_ext = ".jpg"
+    if path_ext in exts:
+        return path_ext
+    if ctype in cmap:
+        return cmap[ctype]
+    if hint and ctype in ("", "application/octet-stream", "binary/octet-stream"):
+        return hint
+    raise MusicError("format")
+
+
+def _music_magic_ok(ext: str, head: bytes) -> bool:
+    if ext == ".mp3":
+        return head[:3] == b"ID3" or (len(head) > 1 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
+    if ext == ".m4a":
+        return head[4:8] == b"ftyp"
+    if ext == ".ogg":
+        return head[:4] == b"OggS"
+    if ext == ".jpg":
+        return head[:2] == b"\xff\xd8"
+    if ext == ".png":
+        return head[:4] == b"\x89PNG"
+    return True
+
+
+def _music_download(url: str, base: str, kind: str, hint: Optional[str] = None) -> str:
+    """Blocking (run in a thread). Streams to `base`+ext with size / time / format checks."""
+    limit = MUSIC_MAX_BYTES if kind == "audio" else MUSIC_IMG_MAX_BYTES
+    budget = MUSIC_DL_TIMEOUT if kind == "audio" else MUSIC_IMG_TIMEOUT
+    started = time.time()
+    path = None
+    try:
+        with requests.get(url, stream=True, timeout=(8, 20), headers={"User-Agent": MUSIC_UA}) as r:
+            if r.status_code != 200:
+                raise MusicError("network")
+            ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            ext = _music_pick_ext(url, ctype, kind, hint)
+            if _to_int(r.headers.get("Content-Length")) > limit:
+                raise MusicError("size")
+            path = base + ext
+            size = 0
+            with open(path, "wb") as f:
+                for chunk in r.iter_content(65536):
+                    if not chunk:
+                        continue
+                    if size == 0 and not _music_magic_ok(ext, chunk[:16]):
+                        raise MusicError("invalid")
+                    size += len(chunk)
+                    if size > limit:
+                        raise MusicError("size")
+                    if time.time() - started > budget:
+                        raise MusicError("network", "timeout")
+                    f.write(chunk)
+    except requests.RequestException as e:
+        print(f"[music] download failed: {type(e).__name__}", flush=True)
+        raise MusicError("network")
+    if not path or size == 0:
+        raise MusicError("invalid")
+    return path
+
+
+def _music_youtube(query: str, base: str):
+    """Opt-in tier. No cookies, no browser profile, no external binary (yt-dlp python module)."""
     try:
         import yt_dlp
     except ImportError:
-        return await say(event, "❌ yt_dlp install nahi hai")
-    await say(event, "⚡ searching & downloading...")
-    out = os.path.join(TMP_DIR, f"m_{int(time.time())}")
+        raise MusicError("other", "yt-dlp missing")
     opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio/best",
-        "outtmpl": out + ".%(ext)s", "noplaylist": True, "quiet": True,
+        "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]", "outtmpl": base + ".%(ext)s",
+        "noplaylist": True, "quiet": True, "no_warnings": True, "noprogress": True,
+        "max_filesize": MUSIC_MAX_BYTES, "socket_timeout": 20, "retries": 2,
         "match_filter": yt_dlp.utils.match_filter_func("duration < 900"),
     }
-
-    def run():
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(f"ytsearch1:{arg}", download=True)
-            return info["entries"][0] if "entries" in info else info
-
+    node = shutil.which("node")
+    if node:  # newer yt-dlp can use Node as its JS runtime; older versions ignore the key
+        opts["js_runtimes"] = {"node": {"path": node}}
     try:
-        info = await asyncio.to_thread(run)
-        path = next((os.path.join(TMP_DIR, f) for f in os.listdir(TMP_DIR)
-                     if f.startswith(os.path.basename(out))), None)
-        if not path:
-            return await say(event, "❌ Song nahi mila (15 min se chhota hona chahiye)")
-        if event.out:
-            await event.delete()
-        await client.send_file(event.chat_id, path, caption=lofi(f"🎧 {info.get('title', '')}"))
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"ytsearch1:{query}", download=True)
     except Exception as e:
-        await say(event, f"❌ Music fail → {str(e)[:60]}")
-    finally:
-        for f in os.listdir(TMP_DIR):
-            if f.startswith(os.path.basename(out)):
+        low = str(e).lower()
+        print(f"[music:youtube] {type(e).__name__}", flush=True)
+        if "sign in" in low or "not a bot" in low or "confirm you" in low or "cookies" in low:
+            raise MusicError("auth")
+        raise MusicError("network")
+    entries = [x for x in ((info or {}).get("entries") or [info]) if x]
+    if not entries:
+        raise MusicError("notfound")
+    entry = entries[0]
+    path = next((p for p in sorted(glob.glob(glob.escape(base) + ".*"))
+                 if os.path.splitext(p)[1].lower() in _MUSIC_AUDIO_EXTS), None)
+    if not path:
+        raise MusicError("format")
+    track = {
+        "source": "YouTube", "title": _clean(entry.get("title"), 120) or query,
+        "artist": _clean(entry.get("uploader") or entry.get("channel"), 120), "album": "", "year": "",
+        "duration": _to_int(entry.get("duration")), "note": "",
+    }
+    return track, path, None
+
+
+def _music_cleanup(base: str) -> None:
+    for p in glob.glob(glob.escape(base) + "*"):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def _music_cleanup_stale(max_age: int = 600) -> None:
+    now = time.time()
+    try:
+        names = os.listdir(TMP_DIR)
+    except OSError:
+        return
+    for name in names:
+        p = os.path.join(TMP_DIR, name)
+        try:
+            if _MUSIC_STALE_RE.match(name) and now - os.path.getmtime(p) > max_age:
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def _music_fetch(query: str, base: str):
+    """Blocking. Returns (track, audio_path, cover_path|None) or raises MusicError."""
+    finders = []
+    if os.environ.get("JAMENDO_CLIENT_ID", "").strip():
+        finders.append(_music_find_jamendo)
+    finders += [_music_find_deezer, _music_find_itunes]
+    errors = []
+    for finder in finders:
+        try:
+            tracks = finder(query)
+        except MusicError as e:
+            errors.append(e)
+            continue
+        if not tracks:
+            errors.append(MusicError("notfound"))
+            continue
+        for track in tracks[:3]:
+            try:
+                audio = _music_download(track["audio_url"], base, "audio", track.get("ext_hint"))
+            except MusicError as e:
+                errors.append(e)
+                _music_cleanup(base)
+                continue
+            cover = None
+            if _is_http(track.get("image_url")):
                 try:
-                    os.remove(os.path.join(TMP_DIR, f))
-                except Exception:
-                    pass
+                    cover = _music_download(track["image_url"], base + "_cover", "image")
+                except MusicError:
+                    cover = None
+            return track, audio, cover
+    if MUSIC_ALLOW_YOUTUBE:
+        try:
+            return _music_youtube(query, base)
+        except MusicError as e:
+            errors.append(e)
+            _music_cleanup(base)
+    raise MusicError(_music_worst(errors))
+
+
+def _music_worst(errors) -> str:
+    kinds = {e.kind for e in errors}
+    main = next((k for k in ("size", "format", "invalid", "network") if k in kinds), "notfound")
+    return main + ("+auth" if "auth" in kinds else "")
+
+
+def _music_error_text(kind: str) -> str:
+    base, _, extra = kind.partition("+")
+    msg = {
+        "notfound": "❌ Song nahi mila",
+        "network": "❌ Music source abhi unavailable hai (network/timeout), thodi der baad try karo",
+        "invalid": "❌ Source se invalid response aaya, dobara try karo",
+        "format": "❌ Is source ka audio format supported nahi hai",
+        "size": f"❌ File bahut badi hai (limit {MUSIC_MAX_MB} MB)",
+    }.get(base, "❌ Music fail, baad me try karo")
+    if extra == "auth":
+        msg += "\n⚠️ YouTube ne sign-in verification maanga — is server se YouTube source use nahi ho sakta"
+    return msg
+
+
+def _music_caption(t: dict) -> str:
+    lines = [f"🎧 {t['title']}"]
+    if t.get("artist"):
+        lines.append(f"🎤 {t['artist']}")
+    if t.get("album"):
+        lines.append(f"💿 {t['album']}")
+    if t.get("year"):
+        lines.append(f"📅 {t['year']}")
+    dur = t.get("full_duration") or t.get("duration")
+    if dur:
+        lines.append(f"⏱ {dur // 60}:{dur % 60:02d}")
+    lines.append(f"📻 {t['source']}")
+    if t.get("note"):
+        lines.append(f"ℹ️ {t['note']}")
+    return lofi("\n".join(lines))[:1024]
+
+
+@register("lmusic", "music")
+async def cmd_music(event, arg):
+    global _music_sem
+    query = re.sub(r"\s+", " ", arg or "").strip()
+    if not query:
+        return await say(event, f"❌ Usage → {PREFIX}music <song name>")
+    if len(query) > 150:
+        return await say(event, "❌ Song name bahut lamba hai (max 150 characters)")
+    key = (event.chat_id, event.id)
+    if key in _music_inflight:  # same message handled twice -> never send twice
+        return
+    _music_inflight.add(key)
+    base = os.path.join(TMP_DIR, f"{MUSIC_TMP_PREFIX}{uuid.uuid4().hex}")
+    status = None
+    try:
+        status = await say(event, "⚡ searching & downloading...")
+        if _music_sem is None:
+            _music_sem = asyncio.Semaphore(2)
+        async with _music_sem:
+            track, audio, cover = await asyncio.to_thread(_music_fetch, query, base)
+        attrs = [types.DocumentAttributeAudio(
+            duration=track.get("duration") or 0, title=track["title"][:100],
+            performer=(track.get("artist") or "")[:100] or None)]
+        await client.send_file(event.chat_id, audio, caption=_music_caption(track), attributes=attrs,
+                               thumb=cover, parse_mode=None, force_document=False)
+    except FloodWaitError:
+        raise
+    except MusicError as e:
+        return await say(event, _music_error_text(e.kind))
+    except Exception as e:
+        print(f"[music] send failed: {type(e).__name__}", flush=True)
+        return await say(event, "❌ Music bhejna fail hua, baad me try karo")
+    finally:
+        _music_inflight.discard(key)
+        _music_cleanup(base)
+    if status is not None:  # sent OK -> remove the "searching" message
+        try:
+            await status.delete()
+        except Exception:
+            pass
 
 
 # ═════════════════════ BANNER ═════════════════════
@@ -899,6 +1463,7 @@ async def main():
     global ME_ID
     global _instance_lock
     _instance_lock = open(os.path.join(DATA_DIR, ".lofi_core.lock"), "a")
+    _music_cleanup_stale()
     fcntl.flock(_instance_lock, fcntl.LOCK_EX)
     await client.connect()
     if not await client.is_user_authorized():
